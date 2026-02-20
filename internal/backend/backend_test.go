@@ -406,3 +406,80 @@ func compareStreamingObjects(o1, o2 StreamingObject) error {
 	}
 	return nil
 }
+
+type blockingReadSeekCloser struct {
+	pr *io.PipeReader
+}
+
+func (b blockingReadSeekCloser) Read(p []byte) (int, error) {
+	return b.pr.Read(p)
+}
+
+func (b blockingReadSeekCloser) Seek(offset int64, whence int) (int64, error) {
+	return 0, fmt.Errorf("not implemented")
+}
+
+func (b blockingReadSeekCloser) Close() error {
+	return b.pr.Close()
+}
+
+func TestCreateObjectDoesNotBlockGetObject(t *testing.T) {
+	testForStorageBackends(t, func(t *testing.T, storage Storage) {
+		const bucketName = "test-bucket"
+		err := storage.CreateBucket(bucketName, BucketAttrs{})
+		noError(t, err)
+
+		// Pre-create an object we'll try to read concurrently.
+		existing := Object{
+			ObjectAttrs: ObjectAttrs{
+				BucketName: bucketName,
+				Name:       "readable-object",
+			},
+			Content: []byte("hello"),
+		}
+		obj, err := storage.CreateObject(existing.StreamingObject(), NoConditions{})
+		noError(t, err)
+		obj.Close()
+
+		// Start a slow streaming upload using an io.Pipe. The writer end
+		// is held open so the CreateObject call blocks reading the body.
+		pr, pw := io.Pipe()
+		slowObj := StreamingObject{
+			ObjectAttrs: ObjectAttrs{
+				BucketName: bucketName,
+				Name:       "slow-upload",
+			},
+			Content: blockingReadSeekCloser{pr},
+		}
+
+		createDone := make(chan struct{})
+		go func() {
+			defer close(createDone)
+			_, _ = storage.CreateObject(slowObj, NoConditions{})
+		}()
+
+		// Give the CreateObject goroutine time to acquire the lock.
+		time.Sleep(100 * time.Millisecond)
+
+		// Try to read the pre-existing object. This should not block.
+		readDone := make(chan error, 1)
+		go func() {
+			got, err := storage.GetObject(bucketName, "readable-object")
+			if err == nil {
+				got.Close()
+			}
+			readDone <- err
+		}()
+
+		select {
+		case err := <-readDone:
+			noError(t, err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("GetObject blocked for 2s — deadlock: CreateObject holds the lock while reading a slow streaming body")
+		}
+
+		// Unblock the upload so the test can clean up.
+		pw.Close()
+		<-createDone
+	})
+}
