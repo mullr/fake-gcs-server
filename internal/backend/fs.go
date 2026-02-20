@@ -206,6 +206,35 @@ func (s *storageFS) CreateObject(obj StreamingObject, conditions Conditions) (St
 	// filesystem backend and handle generations outside of the backends.
 	obj.Generation = time.Now().UnixNano() / 1000
 
+	// Nothing to do if this operation only creates directories
+	if strings.HasSuffix(obj.Name, "/") {
+		// TODO: populate Crc32c, Md5Hash, and Etag
+		return StreamingObject{obj.ObjectAttrs, noopSeekCloser{bytes.NewReader([]byte{})}}, nil
+	}
+
+	// Buffer the streaming content before acquiring the lock so that a slow
+	// upload does not hold the global mutex and block concurrent reads.
+	var buf bytes.Buffer
+	hasher := checksum.NewStreamingHasher()
+	objectContent := io.TeeReader(obj.Content, hasher)
+
+	if _, err := io.Copy(&buf, objectContent); err != nil {
+		return StreamingObject{}, err
+	}
+
+	if obj.Crc32c == "" {
+		obj.Crc32c = hasher.EncodedCrc32cChecksum()
+	}
+	if obj.Md5Hash == "" {
+		obj.Md5Hash = hasher.EncodedMd5Hash()
+	}
+	if obj.Etag == "" {
+		obj.Etag = obj.Md5Hash
+	}
+	if obj.StorageClass == "" {
+		obj.StorageClass = "STANDARD"
+	}
+
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
 	err := s.createBucket(obj.BucketName, BucketAttrs{VersioningEnabled: false})
@@ -228,33 +257,6 @@ func (s *storageFS) CreateObject(obj StreamingObject, conditions Conditions) (St
 	path := filepath.Join(s.rootDir, url.PathEscape(obj.BucketName), obj.Name)
 	if err = os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return StreamingObject{}, err
-	}
-
-	// Nothing to do if this operation only creates directories
-	if strings.HasSuffix(obj.Name, "/") {
-		// TODO: populate Crc32c, Md5Hash, and Etag
-		return StreamingObject{obj.ObjectAttrs, noopSeekCloser{bytes.NewReader([]byte{})}}, nil
-	}
-
-	var buf bytes.Buffer
-	hasher := checksum.NewStreamingHasher()
-	objectContent := io.TeeReader(obj.Content, hasher)
-
-	if _, err = io.Copy(&buf, objectContent); err != nil {
-		return StreamingObject{}, err
-	}
-
-	if obj.Crc32c == "" {
-		obj.Crc32c = hasher.EncodedCrc32cChecksum()
-	}
-	if obj.Md5Hash == "" {
-		obj.Md5Hash = hasher.EncodedMd5Hash()
-	}
-	if obj.Etag == "" {
-		obj.Etag = obj.Md5Hash
-	}
-	if obj.StorageClass == "" {
-		obj.StorageClass = "STANDARD"
 	}
 
 	// TODO: Handle if metadata is not present more gracefully?

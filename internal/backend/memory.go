@@ -226,19 +226,20 @@ func (s *storageMemory) DeleteBucket(name string) error {
 
 // CreateObject stores an object in the backend.
 func (s *storageMemory) CreateObject(obj StreamingObject, conditions Conditions) (StreamingObject, error) {
+	bufferedObj, err := obj.BufferedObject()
+	if err != nil {
+		return StreamingObject{}, err
+	}
+
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
 	bucketInMemory, err := s.getBucketInMemory(obj.BucketName)
 	if err != nil {
 		bucketInMemory = newBucketInMemory(obj.BucketName, false, BucketAttrs{})
 	}
-	bufferedObj, err := obj.BufferedObject()
 	currentGeneration := findLastObjectGeneration(bufferedObj, bucketInMemory.activeObjects)
 	if !conditions.ConditionsMet(currentGeneration) {
 		return StreamingObject{}, PreConditionFailed
-	}
-	if err != nil {
-		return StreamingObject{}, err
 	}
 	newObj := bucketInMemory.addObject(bufferedObj)
 	s.buckets[obj.BucketName] = bucketInMemory
